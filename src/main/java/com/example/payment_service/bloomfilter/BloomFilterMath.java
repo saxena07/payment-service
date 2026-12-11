@@ -39,6 +39,29 @@ public final class BloomFilterMath {
 		return Math.max(1, (int) Math.round((double) bits / expectedInsertions * LN2));
 	}
 
+	/**
+	 * Expected false-positive rate after n insertions into m bits with k hash functions:
+	 * p = (1 - e<sup>-k &times; n / m</sup>)<sup>k</sup>.
+	 * For m = 9,585,059, k = 7: about 1% at n = 1,000,000 and about 15.7% at n = 2,000,000.
+	 *
+	 * @param bits       m, at least 1
+	 * @param insertions n, 0 or more (0 gives 0.0)
+	 * @param hashes     k, at least 1
+	 */
+	public static double falsePositiveRate(long bits, long insertions, int hashes) {
+		if (bits < 1) {
+			throw new IllegalArgumentException("bits must be at least 1, was " + bits);
+		}
+		if (insertions < 0) {
+			throw new IllegalArgumentException("insertions must not be negative, was " + insertions);
+		}
+		if (hashes < 1) {
+			throw new IllegalArgumentException("hashes must be at least 1, was " + hashes);
+		}
+		double fillRatio = 1 - Math.exp(-(double) hashes * insertions / bits);
+		return Math.pow(fillRatio, hashes);
+	}
+
 	private static void requirePositive(long expectedInsertions) {
 		if (expectedInsertions < 1) {
 			throw new IllegalArgumentException("expectedInsertions must be at least 1, was " + expectedInsertions);

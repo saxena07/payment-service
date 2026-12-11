@@ -1,59 +1,45 @@
 # Payment Service with a Bloom Filter
 
-## 1. Overview
+A Spring Boot payment service where a Bloom filter (written from scratch, no Guava or other library) sits in front of the database to cut down on duplicate-check lookups.
 
-This is a small Spring Boot payment service. Every payment request comes with a `transactionId`, and the service has to make sure one ID is only ever processed once. Normally that means a database lookup on every request. To avoid most of those lookups I wrote a Bloom filter from scratch (no Guava or any other library) and put it in front of the database.
+Every payment request carries a `transactionId`, and an ID must only ever be processed once. The obvious way is to look the ID up in the database on every request, but almost every request is new, so almost every lookup comes back empty. The filter answers "have I seen this ID?" with either "definitely not" or "maybe". On "definitely not" I skip the lookup. On "maybe" I check the database, since the filter can give false positives.
 
-How it works in short:
+The filter is only a speed-up. What actually stops duplicate payments is the unique constraint on `transaction_id`. If you took the filter out, the service would still be correct, just slower.
 
-- The filter answers "have I seen this ID before?" with either "definitely not" or "maybe".
-- On "definitely not" the service skips the database lookup and goes straight to inserting the payment.
-- On "maybe" it checks the database, because the filter can be wrong in that direction (a false positive).
-- The unique constraint on `transaction_id` in the database is what really stops duplicates. The filter is only there to make things faster. If it were removed, the service would still be correct, just slower.
+Built with Java 17, Spring Boot 4.2, Spring Data JPA, H2 and JUnit 5.
 
-What I'm happy with: a new ID never needs a lookup, a repeated ID gets the old result back without charging again, and the filter never forgets an ID it was given, even when 100 requests for the same ID arrive at the same moment. The tests for these are listed in [section 11](#11-testing).
+## Running it
 
-## 2. Quick start
-
-You need Java 17 or newer. Maven isn't needed, the wrapper downloads it.
+You only need Java 17 or newer. The Maven wrapper downloads Maven.
 
 ```bash
-./mvnw clean verify          # builds and runs all 114 tests, takes about 10 seconds
-./mvnw spring-boot:run       # starts on http://localhost:8080
+./mvnw clean verify       # build + all 114 tests, about 10 seconds on my laptop
+./mvnw spring-boot:run    # http://localhost:8080
 ```
 
-Other useful things:
-
-- H2 console: `http://localhost:8080/h2-console` (JDBC URL `jdbc:h2:mem:payments`, user `sa`, no password)
-- Coverage report: `target/site/jacoco/index.html` after `./mvnw verify`
+The H2 console is at `http://localhost:8080/h2-console` (JDBC URL `jdbc:h2:mem:payments`, user `sa`, empty password). It's only meant for local use. The JaCoCo coverage report ends up in `target/site/jacoco/index.html`.
 
 Settings in `application.properties`:
 
-| Property | Default | What it does |
+| Property | Default | |
 | --- | --- | --- |
-| `bloom.expected-insertions` | `1000000` | How many IDs the filter is sized for (n) |
-| `bloom.false-positive-rate` | `0.01` | Target false-positive rate at n IDs (p) |
-| `payment.gateway.delay` | `100ms` | Delay of the fake payment gateway |
-| `payment.gateway.decline-above` | `100000.00` | The fake gateway declines amounts above this, so the failure path is easy to try |
+| `bloom.expected-insertions` | `1000000` | n, how many IDs the filter is sized for |
+| `bloom.false-positive-rate` | `0.01` | p, the target false-positive rate at n IDs |
+| `payment.gateway.delay` | `100ms` | delay of the fake gateway |
+| `payment.gateway.decline-above` | `100000.00` | the fake gateway declines anything above this, so the failure path is easy to try |
 
-## 3. API
+## API
 
-Errors all come back in the same shape (RFC 7807 `ProblemDetail`: `title`, `status`, `detail` and sometimes extra fields).
-
-| Method | Path | Responses |
+| Method | Path | |
 | --- | --- | --- |
-| `POST` | `/api/payments` | 201 new payment, 200 same request sent again, 409 ID reused with a different body or still in progress, 400 invalid input |
+| `POST` | `/api/payments` | 201 new, 200 repeat of an earlier request, 409 conflict, 400 invalid |
 | `GET` | `/api/payments/{transactionId}` | 200 or 404 |
-| `GET` | `/api/bloom-filter/check/{transactionId}` | 200 with `{ transactionId, mightContain, meaning }` |
-| `GET` | `/api/bloom-filter/stats` | 200 with filter size, fill ratio, estimated false-positive rate and the lookup counters |
+| `GET` | `/api/bloom-filter/check/{transactionId}` | what the filter says about an ID |
+| `GET` | `/api/bloom-filter/stats` | extra, not in the brief: filter size, fill ratio and lookup counters, so you can see how many lookups were skipped |
 
-The request body for `POST /api/payments` has three fields:
+Request body: `transactionId` (required, up to 64 characters of `A-Z a-z 0-9 . _ : -`, chosen by the client), `amount` (at least 0.01, max 2 decimals) and `currency` (3 upper-case letters, e.g. `INR`). Errors come back as RFC 7807 `ProblemDetail` JSON.
 
-- `transactionId`: required, up to 64 characters from `A-Z a-z 0-9 . _ : -`. The client makes it up.
-- `amount`: required, at least `0.01`, at most 2 decimal places.
-- `currency`: required, 3 upper-case letters like `INR`.
-
-### New payment (201)
+Create a payment:
 
 ```bash
 curl -i -X POST localhost:8080/api/payments -H 'Content-Type: application/json' \
@@ -67,20 +53,9 @@ Location: /api/payments/TXN-1001
  "createdAt":"2026-12-11T17:02:59.783792Z","updatedAt":"2026-12-11T17:02:59.942588Z"}
 ```
 
-### Same request again (200)
+Sending it again (here with `1500` instead of `1500.00`, which counts as the same amount) returns **200** with the same body. Nothing is charged a second time.
 
-```bash
-curl -X POST localhost:8080/api/payments -H 'Content-Type: application/json' \
-  -d '{"transactionId":"TXN-1001","amount":1500,"currency":"INR"}'
-```
-```json
-{"transactionId":"TXN-1001","amount":1500.00,"currency":"INR","status":"SUCCESS",
- "createdAt":"2026-12-11T17:02:59.783792Z","updatedAt":"2026-12-11T17:02:59.942588Z"}
-```
-
-I sent `1500` this time instead of `1500.00`, and it still counts as the same request. The old payment is returned as it was, nothing is charged again.
-
-### Same ID, different amount (409)
+Same ID, different amount:
 
 ```bash
 curl -X POST localhost:8080/api/payments -H 'Content-Type: application/json' \
@@ -92,9 +67,9 @@ curl -X POST localhost:8080/api/payments -H 'Content-Type: application/json' \
  "transactionId":"TXN-1001","reason":"DIFFERENT_REQUEST"}
 ```
 
-If the first request with that ID is still being processed, you get a 409 as well, with `"reason":"IN_PROGRESS"`.
+If the first request for an ID is still being processed, the second one gets the same 409 with `"reason":"IN_PROGRESS"`.
 
-### Invalid input (400)
+Invalid input:
 
 ```bash
 curl -X POST localhost:8080/api/payments -H 'Content-Type: application/json' \
@@ -107,28 +82,9 @@ curl -X POST localhost:8080/api/payments -H 'Content-Type: application/json' \
            "transactionId":"may contain only letters, digits, '.', '_', ':' and '-'"}}
 ```
 
-### Declined payment (201 with status FAILED)
+A declined payment (`"amount":250000`) still returns 201, but with `"status":"FAILED"`. `GET /api/payments/NOPE` returns a 404 in the same error format.
 
-```bash
-curl -X POST localhost:8080/api/payments -H 'Content-Type: application/json' \
-  -d '{"transactionId":"TXN-BIG","amount":250000,"currency":"INR"}'
-```
-```json
-{"transactionId":"TXN-BIG","amount":250000.00,"currency":"INR","status":"FAILED",
- "createdAt":"2026-12-11T17:03:00.111393Z","updatedAt":"2026-12-11T17:03:00.215935Z"}
-```
-
-### Payment not found (404)
-
-```bash
-curl localhost:8080/api/payments/NOPE
-```
-```json
-{"title":"Payment not found","status":404,
- "detail":"No payment found for transaction ID NOPE","transactionId":"NOPE"}
-```
-
-### Asking the Bloom filter directly
+Checking the filter:
 
 ```bash
 curl localhost:8080/api/bloom-filter/check/TXN-1001
@@ -137,15 +93,10 @@ curl localhost:8080/api/bloom-filter/check/TXN-1001
 {"transactionId":"TXN-1001","mightContain":true,"meaning":"POSSIBLY_PRESENT"}
 ```
 
-Before `TXN-1001` was created, the same call gave `"mightContain":false,"meaning":"DEFINITELY_ABSENT"`.
+Before `TXN-1001` existed, the same call returned `false` / `DEFINITELY_ABSENT`.
 
-### Filter stats
+After the requests above, `/api/bloom-filter/stats` shows two skipped lookups (the two new IDs) and two performed ones (the repeat and the conflicting request):
 
-This is the output after the example requests above (`TXN-1001` created, repeated and rejected once, then `TXN-BIG` created):
-
-```bash
-curl localhost:8080/api/bloom-filter/stats
-```
 ```json
 {"bitSize":9585059,"hashCount":7,"approximateInsertions":2,
  "fillRatio":1.46e-6,"expectedFpp":1.4e-41,
@@ -153,25 +104,9 @@ curl localhost:8080/api/bloom-filter/stats
  "lookupSkipRate":0.5}
 ```
 
-`lookupSkipRate` is skipped lookups divided by all lookups, and repeated IDs always need a lookup, so it never reaches 1.0 when there are repeats. Here the two new IDs skipped it, and the two lookups were for the repeat and the conflicting request.
+`lookupSkipRate` counts every request, and a repeated ID always needs a lookup, so it can't reach 1.0 when there are repeats.
 
-## 4. Architecture
-
-Packages (all under `com.example.payment_service`):
-
-- `bloomfilter`: `BloomFilter`, `HashStrategy`, `DoubleHashingStrategy`, `BloomFilterMath`
-- `bloomfilter.hash`: `Murmur3` and `Fnv1a`, both written by hand
-- `entity`: `Payment` and `PaymentStatus`. The table has a named unique constraint on `transaction_id`.
-- `repository`: `PaymentRepository`
-- `service`: `PaymentService`, `PaymentGateway`, `FakePaymentGateway`, `BloomFilterMetrics`, `PaymentResult`
-- `controller`: `PaymentController` and `BloomFilterController`
-- `dto`: the request and response records, with validation on the request
-- `config`: builds the filter bean from the `bloom.*` properties
-- `exception`: `GlobalExceptionHandler` and the two exceptions it handles
-
-One rule I stuck to: the `bloomfilter` package doesn't import anything from Spring. That keeps it easy to test on its own and reuse somewhere else.
-
-### What happens on a payment request
+## How a payment is processed
 
 ```mermaid
 flowchart LR
@@ -185,140 +120,101 @@ flowchart LR
     F --> E[Charge gateway<br/>mark SUCCESS or FAILED<br/>201 Created]
 ```
 
-1. Ask the filter. If it says "definitely absent", skip the lookup. If it says "possibly present", look the ID up. No row means it was a false positive and the request carries on as a new one.
-2. Claim the ID by inserting a `PENDING` row in its own short transaction. If two requests race, the unique constraint lets one insert win. The other gets a `DataIntegrityViolationException` and falls back to replay or 409.
-3. Once that insert has committed, add the ID to the filter (in an `afterCommit` hook). This way an insert that rolled back can never end up in the filter.
-4. Call the gateway with no transaction open, so no database connection is held during a slow call. Then mark the payment `SUCCESS` or `FAILED`.
+1. Ask the filter. "Definitely absent" means no lookup. "Possibly present" means look the ID up, and if there's no row it was a false positive, so carry on as new.
+2. Claim the ID by inserting a `PENDING` row in its own short transaction. If two requests race, the unique constraint lets exactly one insert through. The other gets a `DataIntegrityViolationException`, and I check that it's really this constraint (by name) before treating it as a duplicate.
+3. Once the insert has committed, add the ID to the filter. This happens in an `afterCommit` hook, so a rolled-back insert never ends up in the filter.
+4. Call the gateway with no transaction open, so no DB connection is held while waiting on it. Then mark the payment `SUCCESS` or `FAILED`.
 
-## 5. Bloom filter math
+Code layout, all under `com.example.payment_service`: `bloomfilter` (the filter, hashing strategy and the sizing maths), `bloomfilter.hash` (Murmur3 and FNV-1a), `entity`, `repository`, `service` (payment flow, gateway, counters), `controller`, `dto`, `config` and `exception`. The `bloomfilter` packages don't import anything from Spring, so they can be tested and reused on their own.
 
-### The formulas
+## Sizing the filter
 
-After adding n items to m bits using k hash functions, the chance that one particular bit is still 0 is about e^(−kn/m). A false positive happens when all k bits of an item that was never added are 1, so:
+With n items in m bits and k hash functions, a given bit is still 0 with probability about e^(−kn/m). A false positive needs all k bits of a never-added item to be 1:
 
 p ≈ (1 − e^(−kn/m))^k
 
-For fixed m and n, this is smallest when half the bits are set (e^(−kn/m) = 1/2). Solving that for k gives:
+For fixed m and n this is lowest when half the bits are set, i.e. e^(−kn/m) = 1/2, which gives
 
 k = (m / n) · ln 2
 
-Putting that k back in gives p = (1/2)^k, which after taking logs becomes ln p = −(m/n)(ln 2)², so:
+At that k, p = (1/2)^k. Taking logs, ln p = −(m/n)(ln 2)², so
 
 m = −n · ln p / (ln 2)²
 
-They're in `BloomFilterMath` (`optimalBits`, `optimalHashes`, `falsePositiveRate`) and `BloomFilterMathTest` checks them.
+For the assignment's numbers, n = 1,000,000 and p = 0.01:
 
-### The numbers for n = 1,000,000 and p = 0.01
+| | |
+| --- | --- |
+| m | 1,000,000 × 4.605170 / 0.480453 = 9,585,058.4 → **9,585,059 bits** |
+| memory | 9,585,059 / 8 = **1,198,133 bytes** (≈ 1.14 MiB, about 9.6 bits per ID) |
+| k | 9.585059 × 0.693147 = 6.64 → **7** |
+| actual p with k = 7 | ≈ 1.00% |
 
-- ln 0.01 = −4.605170 and (ln 2)² = 0.480453
-- m = 1,000,000 × 4.605170 / 0.480453 = 9,585,058.4, rounded up to **9,585,059 bits**
-- That's 9,585,059 / 8 = **1,198,133 bytes**, about 1.14 MiB, or roughly 9.6 bits per ID
-- k = 9.585059 × 0.693147 = 6.64, rounded to **7**
-- With k = 7 the real false-positive rate comes out at about 1.00%
+The bits are stored in a `long[]` of 149,767 words, so the real allocation is 1,198,136 bytes. A `HashSet<String>` of a million IDs would be somewhere around 100 MB (a rough estimate, I didn't measure it), so the filter is roughly 100× smaller in exchange for the 1% false positives.
 
-The bit array is a `long[]` with 149,767 entries, so it really takes 1,198,136 bytes (it rounds up to whole 64-bit words).
+These formulas are in `BloomFilterMath`, and `BloomFilterMathTest` checks the numbers above.
 
-For comparison, a `HashSet<String>` holding a million IDs would take something like 100 MB. That's a rough guess, I didn't measure it. Either way the filter is about 100 times smaller, and the price is the 1% false positives.
+### More IDs than planned
 
-### What happens when there are more than n IDs
+Going over n never causes false negatives, because set bits stay set. The false-positive rate climbs instead, which means more lookups that find nothing. I filled a filter with m = 9,585,059 and k = 7 to different sizes and probed it with 1,000,000 IDs that were never added:
 
-Going over the planned size never gives false negatives, because bits that were set stay set. What gets worse is the false-positive rate, so more lookups that find nothing. I filled a real filter (m = 9,585,059, k = 7) to different sizes and probed it with 1,000,000 IDs that were never added:
-
-| IDs added | Predicted | Measured | Fill ratio |
+| IDs added | predicted | measured | fill ratio |
 | --- | --- | --- | --- |
-| 0.5 × n (500,000) | 0.03% | 0.03% | 0.306 |
-| 1.0 × n (1,000,000) | 1.00% | 1.02% | 0.518 |
-| 1.5 × n (1,500,000) | 5.79% | 5.82% | 0.665 |
-| 2.0 × n (2,000,000) | 15.75% | 15.73% | 0.768 |
-| 3.0 × n (3,000,000) | 43.60% | 43.61% | 0.888 |
-| 5.0 × n (5,000,000) | 83.19% | 83.18% | 0.974 |
+| 500,000 (0.5×) | 0.03% | 0.03% | 0.306 |
+| 1,000,000 (1×) | 1.00% | 1.02% | 0.518 |
+| 1,500,000 (1.5×) | 5.79% | 5.82% | 0.665 |
+| 2,000,000 (2×) | 15.75% | 15.73% | 0.768 |
+| 3,000,000 (3×) | 43.60% | 43.61% | 0.888 |
+| 5,000,000 (5×) | 83.19% | 83.18% | 0.974 |
 
-The measured numbers match the formula well. I measured all of these with a throwaway program. `BloomFilterAccuracyTest` repeats the 1× and 2× rows as real tests.
+`BloomFilterAccuracyTest` asserts the 1× and 2× rows. The fill ratio is about 0.5 at the planned size, so it's a good number to watch. Once it goes past that, it's time to build a bigger filter from the database.
 
-The fill ratio is a good warning sign: it's around 0.5 when the filter is full to its planned size. If it climbs past that, the fix is to build a bigger filter from the database.
+## Hashing
 
-## 6. Hashing strategy
+IDs are turned into bytes as UTF-8, so the same ID gives the same bits on any machine.
 
-I used the Strategy design pattern for `HashStrategy`, to make the project extensible, as different strategies can be introduced in future. `BloomFilter` only knows the `HashStrategy` interface. `DoubleHashingStrategy` is the default, and you can pass a different one to the `BloomFilter` constructor without touching the filter itself.
+I use two hashes, both written by hand from their published specs and checked against reference test vectors (`Murmur3Test`, `Fnv1aTest`):
 
-Strings are turned into bytes with UTF-8 (never the platform default), so the same ID always gives the same bits on any machine.
+- **h₁ = Murmur3 (32-bit).** Fast, and it mixes well: flip one input bit and about half the output bits change.
+- **h₂ = FNV-1a (32-bit).** Simple, and a completely different design from Murmur3, so the two values aren't related.
 
-### Two hashes, combined with double hashing
-
-- h₁ comes from Murmur3 (32-bit). It's fast and mixes well: changing one input bit changes about half the output bits.
-- h₂ comes from FNV-1a (32-bit). It's simple, and being a completely different algorithm it doesn't share any pattern with Murmur3.
-
-I wrote both from their public specs, with no hashing library. The tests check them against published reference values (`Murmur3Test`, `Fnv1aTest`).
-
-Double hashing (Kirsch and Mitzenmacher, 2006) makes all k positions out of those two numbers:
+All k positions come from those two with double hashing (Kirsch and Mitzenmacher, 2006):
 
 ```
 start = floorMod(h1, m)
 step  = floorMod(h2, m), or 1 if that is 0
-position_i = floorMod(start + i × step, m)      for i = 0 .. k−1
+position_i = floorMod(start + i * step, m)    for i = 0 .. k-1
 ```
 
-With m = 100, h₁ = 23 and h₂ = 17 the positions are 23, 40, 57, 74, 91, 8, 25. So two hashes give k positions, and the accuracy is almost the same as with k separate hashes. The measured false-positive rates in section 5 show that.
+For example, m = 100, h₁ = 23 and h₂ = 17 give 23, 40, 57, 74, 91, 8, 25. So 7 positions cost two hash computations, and the false-positive rate stays where the formula says it should (the table above).
 
-### Edge cases
+The filter only talks to a `HashStrategy` interface, and `DoubleHashingStrategy` is the default. Another strategy can be passed to the `BloomFilter` constructor without changing the filter.
 
-- Negative numbers. Hashes are Java ints and can be negative. `Math.abs(h) % m` is a known trap because `Math.abs(Integer.MIN_VALUE)` is still negative. I use `Math.floorMod` everywhere, which always lands in 0 to m−1. There's a test with `Integer.MIN_VALUE` and `Long.MIN_VALUE`.
-- Overflow. After reducing h₁ and h₂ to the range 0 to m−1, the arithmetic is done in `long`, so `start + i × step` can't overflow.
-- A zero step. See the next part.
+Things that can go wrong, and what I do about them:
 
-### How do I make sure h₂ doesn't put all 7 bits in the same place?
+- **Negative indexes.** Java ints can be negative, and the usual `Math.abs(h) % m` breaks on `Integer.MIN_VALUE` because its absolute value is still negative. I use `Math.floorMod` everywhere, which always gives 0 to m−1.
+- **Overflow.** h₁ and h₂ are reduced into 0..m−1 first and the rest is done in `long`, so `start + i * step` can't overflow.
+- **A zero step.** If the step is 0, all 7 positions land on the same bit. That happens when h₂ is 0, but also whenever h₂ is any multiple of m (m, −m, 3m…). So I reduce h₂ first and then replace a zero step with 1, which covers all of those cases, not just h₂ = 0. With m = 9,585,059 it happens for about 448 of the 2³² possible h₂ values, so it's rare, and when it does happen that ID still gets 7 distinct (neighbouring) bits.
 
-I don't stop h₂ from being 0, because FNV-1a can return 0 for some input. What I make sure of is that the step actually used is never 0 (`DoubleHashingStrategy.indexesFrom`):
+`HashStrategyTest` covers these: `Integer.MIN_VALUE` and `Long.MIN_VALUE` inputs, h₂ = 0, m, −m and 3m, and a chi-square check that 100,000 IDs spread evenly over 1,000 buckets. The position calculation is its own method (`indexesFrom`), so the tests can pass in exact h₁/h₂ values.
 
-```java
-long start = Math.floorMod(h1, (long) m);
-long step  = Math.floorMod(h2, (long) m);   // brings h2 into the range 0 .. m-1
-if (step == 0) {
-    step = 1;                               // never allow a zero step
-}
-// position_i = floorMod(start + i * step, m)
-```
+Why not `String.hashCode()`? It's a weak polynomial hash: IDs that differ only in the last character (`TXN-1001`, `TXN-1002`) get values that are very close, so their bits cluster. It also only gives one number. Why not SHA-256? It spreads well but it's much slower, and a Bloom filter doesn't need protection against attackers.
 
-The problem isn't only h₂ = 0. All k positions land on one bit whenever `step mod m` is 0. With m = 100 and start = 23:
+## Complexity
 
-| h₂ | step after `floorMod(h2, m)` | the 7 positions |
-| --- | --- | --- |
-| 17 | 17 | 23, 40, 57, 74, 91, 8, 25 (all different) |
-| 0 | 0, so it becomes 1 | 23, 24, 25, 26, 27, 28, 29 |
-| 200 (a multiple of m) | 0, so it becomes 1 | 23, 24, 25, 26, 27, 28, 29 |
-| −100 | 0, so it becomes 1 | 23, 24, 25, 26, 27, 28, 29 |
+- `add` and `mightContain` are O(k + L), where L is the ID length (for hashing). `mightContain` stops at the first 0 bit, so absent IDs are usually faster.
+- Space is O(m) bits, independent of ID length. About 9.6 bits per ID at 1%.
+- `fillRatio()` is O(1). I keep a counter that goes up whenever a bit flips from 0 to 1, instead of scanning the array.
 
-A simple `if (h2 == 0) h2 = 1` would only fix the second row. Reducing first and then checking catches all of them. With m = 9,585,059 about 448 different 32-bit values of h₂ end up with a zero step, so it's rare but it can happen. When it does, that one ID gets 7 neighbouring bits instead of 7 spread-out ones. They are still 7 different bits, and it affects around 1 ID in 9.6 million, so the overall false-positive rate doesn't change.
+A bigger m means fewer false positives and more memory. More IDs than planned means more false positives. k has a best value of (m/n) ln 2: too small and the bits are underused, too big and the filter fills up too fast, and each extra hash is extra work per call. I cap k at 30.
 
-`HashStrategyTest.stepGuard` tests it with h₂ = 0, m, −m and 3m and checks that all 7 positions differ. That's possible because the position calculation is its own method, `indexesFrom(h1, h2, k, m)`, so the test can pass those values straight in instead of looking for a string that happens to hash to them.
+## Thread safety
 
-### Why not `String.hashCode()` or SHA-256?
+Many request threads write to the filter at the same time, so this mattered from the start.
 
-- `String.hashCode()` is a weak polynomial hash. IDs that only differ in the last character (`TXN-1001`, `TXN-1002`) get hashes that differ by a tiny amount, so their bits end up close together. It's also just one 32-bit number.
-- SHA-256 spreads very well, but it's a cryptographic hash and a lot slower than Murmur3. A Bloom filter needs speed and good spread, not protection against attackers, so I didn't see a reason to pay for it.
+**Inside the filter.** Setting a bit means OR-ing a mask into one `long` of the array. Done as a plain read-modify-write, two threads that set different bits in the same `long` can both read the old value, and whichever writes last wipes out the other's bit. A lost bit is a false negative, which a Bloom filter must never give. `java.util.BitSet` has exactly this problem (its Javadoc says to synchronize it yourself), which is why I didn't use it.
 
-`HashStrategyTest` also checks the spread with a chi-square test: 100,000 IDs with 7 positions each, spread over 1,000 buckets, stays within the normal range.
-
-## 7. Complexity
-
-- `add(id)` is O(k + L): hash the ID (L is its length), then set k bits.
-- `mightContain(id)` is O(k + L) at worst. It stops at the first bit that's 0, so IDs that aren't in the filter are usually quicker.
-- Space is O(m) bits, whatever the length of the IDs. About 9.6 bits per ID at 1%.
-- `fillRatio()` is O(1). The filter keeps a counter of set bits and updates it whenever a bit flips from 0 to 1, so it never has to scan the array.
-
-How the parameters matter:
-
-- A bigger m (for the same n) means fewer false positives and more memory.
-- More IDs than planned means a fuller filter and more false positives (the table in section 5).
-- k has a sweet spot at (m/n) ln 2. Too few hashes and the bits are underused, too many and the filter fills up fast. k also decides how much work each operation does, which is why I capped it at 30.
-
-## 8. Thread safety
-
-### The race inside the filter
-
-Setting bit 70 means changing `long` number 1 (70 / 64) to `word | (1L << 6)`. If that's done as a normal read, modify, write, two threads can both read the old word, each set their own bit, and the second write wipes out the first one's bit. That's a lost bit, which means a false negative, and a Bloom filter must never do that.
-
-### What I did: one atomic OR per bit
+I set each bit with a single atomic OR instead:
 
 ```java
 private static final VarHandle WORDS = MethodHandles.arrayElementVarHandle(long[].class);
@@ -327,81 +223,56 @@ long previous = (long) WORDS.getAndBitwiseOr(words, position >>> 6, mask);   // 
 long word     = (long) WORDS.getAcquire(words, position >>> 6);              // lookup
 ```
 
-- `getAndBitwiseOr` does the read, the OR and the write as one atomic step. No lock and no retry loop, and no lost updates. It also returns the old value, which is how I know whether the bit was already set and can keep the set-bit counter right.
-- `getAcquire` makes sure a lookup sees bits set by other threads.
-- The counters are `LongAdder`s, which hold up well when many threads update them.
-- Lookups never wait for anything.
+`getAndBitwiseOr` does the read, OR and write as one atomic operation, so no update is lost, with no lock and no retry loop. It also returns the old value, which tells me whether the bit was new (that's how the set-bit counter stays exact). Lookups use `getAcquire`, so once an add has finished, lookups after it will see its bits. Counters are `LongAdder`s.
 
-I looked at two other options. `synchronized` methods would be correct, but every add and lookup would queue behind one lock. `AtomicLongArray` with a compare-and-swap loop is also correct, but it may have to retry under load. The atomic OR was the simplest one without either problem.
+The alternatives I considered were `synchronized` around a `BitSet` (correct, but every add and lookup queues on one lock) and `AtomicLongArray` with a compare-and-set loop (correct, but it can spin under contention). The atomic OR is simpler than both.
 
-A lookup that runs at the same moment as an add might not see the new bits yet and say "absent". That's harmless: the service skips one lookup, and the unique constraint still stops the duplicate insert. Correctness never depends on the filter.
+A lookup that runs at the exact same moment as an add for the same ID may not see the new bits yet and answer "absent". That's fine: the request skips one lookup and the unique constraint still blocks the duplicate insert.
 
-### Why not `java.util.BitSet`?
+**Between requests.** Two identical requests can both get past the filter at once. The filter can't prevent that and doesn't try to. The unique constraint does: one `INSERT` succeeds, and the other request gets the winner's result (or a 409). Only the winner calls the gateway.
 
-Because `BitSet` is not thread-safe and the bit array I use is. The filter gets written to by many request threads at once, so this decided it.
+How I tested it:
 
-| | `java.util.BitSet` | my bit array (`long[]` + `VarHandle`) |
-| --- | --- | --- |
-| Storage | a `long[]` inside | a `long[]` too |
-| Setting a bit | `words[i] \|= mask`, which is three steps (read, OR, write) | `getAndBitwiseOr`, one atomic step |
-| Two threads setting different bits in the same 64-bit word | can overwrite each other, so a bit is lost | both bits always get set |
-| Other threads seeing the write | not guaranteed | guaranteed (`getAcquire` on reads) |
-| Thread-safe? | no, its Javadoc says to synchronize it yourself | yes, and there's a test for it |
+- `BloomFilterConcurrencyTest`: 16 threads add 100,000 IDs each at the same instant, and afterwards none are missing.
+- `PaymentConcurrencyTest`: 100 threads send the same ID at the same instant, repeated 20 times. Every run ends with exactly one SUCCESS, one row and one gateway call.
+- To make sure that test can actually fail, I ran it once with the unique constraint removed. It failed in 18 of the 20 repetitions, with up to 9 rows for one ID.
 
-It's easy to trigger the problem. Bits 3 and 40 sit in the same `long`. If two threads both read the old word and each write back their own bit, one of the bits is lost. For a Bloom filter that means an ID that was added can later show up as "definitely absent". I also tried it quickly with 16 threads setting different bits of one shared `BitSet`, and bits were missing every time.
+## Running more than one instance
 
-You could make `BitSet` safe by wrapping every call in `synchronized`, but then every add and lookup from every request waits on a single lock. The `long[]` with an atomic OR is just as correct without the lock. `BloomFilterConcurrencyTest` covers it: 16 threads adding 100,000 IDs each at the same instant lose nothing.
+Right now the filter is in memory in one JVM. With several instances behind a load balancer, each one only knows the IDs it inserted itself. That's still correct (instance B doesn't know an ID from instance A, skips the lookup, hits the unique constraint and returns the stored result), but you lose some of the speed-up.
 
-### The race between requests
-
-Two identical requests can both get past the filter at the same time. The filter can't stop that and isn't meant to. The unique constraint does: only one `INSERT` works, and the other request gets the winner's result back (or a 409). Only the request that won the insert calls the gateway.
-
-### How I checked it
-
-- `BloomFilterConcurrencyTest`: 16 threads add 100,000 IDs each at once, and no ID is missing afterwards.
-- `PaymentConcurrencyTest`: 100 threads send the same ID at once, repeated 20 times. Every time there's one SUCCESS, one row and one gateway call.
-- I also tried the same test with the unique constraint removed, to make sure the test really catches the problem. It failed in 18 of the 20 repetitions, with up to 9 rows for the same ID.
-
-## 9. Distributed design
-
-Right now the filter lives in memory inside one JVM. With several instances behind a load balancer, each instance only knows the IDs it inserted itself. It still works correctly: an ID inserted on instance A looks "absent" to instance B, so B skips the lookup, its insert hits the unique constraint, and it returns the stored result. All it costs is some of the speed-up.
-
-Options to get that speed-up back:
-
-| Option | How | Cost of a check | Notes |
+| Option | How | Cost per check | |
 | --- | --- | --- | --- |
-| 1. Own filter per instance (what I have now) | Nothing shared | in-process, nanoseconds | Each instance only knows its own IDs. Safe because of the DB constraint. |
-| 2. Own filters, kept in sync | Each instance publishes committed IDs (Redis pub/sub or Kafka) and the others add them. Load from the DB at startup. | in-process, nanoseconds | A late or missed message just means one extra lookup. |
-| 3. One shared Redis bitmap | `SETBIT` and `GETBIT` on one key, with my own hashing and the k commands pipelined | one network round trip | Everyone sees the same bits. If Redis is down, fall back to DB lookups. |
-| 4. RedisBloom module (`BF.ADD`) | Redis does the hashing | one network round trip | Not "from scratch", so I left it out. |
+| 1. One filter per instance (current) | nothing shared | in-process | each instance knows only its own IDs; safe because of the DB constraint |
+| 2. Per-instance filters kept in sync | each instance publishes committed IDs (Redis pub/sub or Kafka), the others add them; load from the DB on startup | in-process | a late or missed message just costs one extra lookup |
+| 3. Shared Redis bitmap | `SETBIT`/`GETBIT` on one key with my own hashing, k commands pipelined | one network round trip | everyone sees the same bits; if Redis is down, fall back to DB lookups |
+| 4. RedisBloom (`BF.ADD`) | Redis does the hashing | one network round trip | not "from scratch", so out for this assignment |
 
-I'd go with option 2. The whole point of the filter is to avoid a network round trip before a database lookup, and options 3 and 4 just swap that for a round trip to Redis, which gives away much of the benefit. With option 2 every check stays in process, and eventual consistency is fine because the database constraint already protects correctness. Option 3 would make more sense if instances come and go very quickly (autoscaling every few minutes), because loading a fresh instance from the database would take too long.
+I'd pick option 2. The reason for the filter is to avoid a network round trip before a DB lookup, and options 3 and 4 replace it with a round trip to Redis. That's still cheaper than the database, but in-process is cheaper again, and eventual consistency is fine here because the database constraint already guarantees correctness. Option 3 would be the better choice if instances are very short-lived (aggressive autoscaling), because then loading every new instance from the database gets too slow.
 
-## 10. Design decisions and assumptions
+## Decisions and assumptions
 
-- The client makes up the `transactionId`, and it identifies one payment. Sending it again means "retry that payment", never "make a new one". It works like an idempotency key.
-- A request counts as a repeat when amount and currency match the stored payment. I compare a SHA-256 hash of the cleaned-up body, so `1500` equals `1500.00` and `inr` equals `INR`. The transaction ID isn't in the hash because both requests already have the same one. A different amount or currency under the same ID is a 409 (`DIFFERENT_REQUEST`).
-- A FAILED payment is final. Sending the same ID again returns the stored FAILED result, and to try again the client has to use a new ID. This keeps "one ID, one outcome" and stops two retries from both charging.
-- If the first request is still `PENDING`, the second one gets a 409 (`IN_PROGRESS`) and should retry later.
-- A declined payment still returns 201 with `status: FAILED`. The payment record was created, and the status tells the result.
-- The filter holds every ID that has a committed row, whatever its final status. So it means "a row exists for this ID".
-- The ID is added to the filter only after the insert commits (`afterCommit`), so it never gets in for an insert that rolled back.
-- `add(null)` throws `IllegalArgumentException`. `mightContain(null)` returns `false`, since null is never added. The empty string is treated as a normal value. The API already rejects both before they reach the filter.
-- Money is `BigDecimal` with 2 decimals. More than 2 decimals gets rejected, it's never rounded.
-- There's no real payment gateway. `FakePaymentGateway` only simulates a delay and declines big amounts. The gateway interface gets the `transactionId`, which a real gateway would use as its own idempotency key.
-- H2 in memory is just for local use. In production it would be something like PostgreSQL, and the unique constraint works the same way.
-- The filter starts empty when the app starts. With in-memory H2 the database is empty then too, so nothing is lost. With a real database, IDs from before the restart would look "absent" until they're seen again. That's still correct, only slower. Loading the IDs from the database at startup would fix it, but I haven't built that.
+- The client generates `transactionId` and it identifies exactly one payment. Sending it again is a retry of that payment, never a new one, so it works as an idempotency key.
+- A repeat is detected by comparing a SHA-256 hash of the normalised amount and currency (`1500` = `1500.00`, `inr` = `INR`). Same ID with a different amount or currency → 409 `DIFFERENT_REQUEST`.
+- A FAILED payment is final. Resending the ID returns the stored FAILED result. To retry, the client uses a new ID. Otherwise two retries could both end up charging.
+- If the first request is still `PENDING`, the second gets 409 `IN_PROGRESS`.
+- A declined payment returns 201 with `status: FAILED`, because a payment record was created.
+- The filter contains every ID that has a committed row, whatever its status.
+- `add(null)` throws `IllegalArgumentException` and `mightContain(null)` returns `false`. The empty string is a normal value. The API rejects both before they get that far anyway.
+- Money is `BigDecimal` with 2 decimals. More decimals are rejected, not rounded.
+- There's no real payment gateway. `FakePaymentGateway` adds a delay and declines large amounts. It still receives the `transactionId`, which a real gateway would use as its idempotency key.
+- H2 in memory is for local use only. In production this would be PostgreSQL or similar, and the unique constraint behaves the same.
 
-## 11. Testing
+## Tests
 
 ```bash
-./mvnw clean verify                     # all 114 tests, plus the coverage report
-./mvnw test -Dtest=PaymentConcurrencyTest
+./mvnw clean verify                          # everything, plus the coverage report
+./mvnw test -Dtest=PaymentConcurrencyTest    # just the 100-thread race
 ```
 
-Line coverage from JaCoCo is 96.9% overall, 100% for `bloomfilter` and `bloomfilter.hash`, and 96.5% for `service`.
+114 tests. JaCoCo line coverage on the last run was 96.9% overall, 100% for the `bloomfilter` packages.
 
-### The required cases and where they are
+The cases the assignment asks for:
 
 | Case | Test |
 | --- | --- |
@@ -413,21 +284,7 @@ Line coverage from JaCoCo is 96.9% overall, 100% for `bloomfilter` and `bloomfil
 | Search empty string | `BloomFilterTest.emptyString` |
 | Multiple transactions stay detectable | `BloomFilterTest.noFalseNegatives` (100,000 IDs) |
 | False positives are possible | `BloomFilterTest.falsePositivesArePossible` |
-| Duplicate payment rejected | `PaymentServiceTest.duplicateIsReplayed` and `PaymentIntegrationTest` |
-| Concurrent requests stay unique | `PaymentConcurrencyTest.sameIdConcurrently` (100 threads, 20 repetitions) |
+| Duplicate payment | `PaymentServiceTest.duplicateIsReplayed`, `PaymentIntegrationTest` |
+| Concurrent requests | `PaymentConcurrencyTest.sameIdConcurrently` (100 threads × 20) |
 
-### All the test classes
-
-| Class | Tests | What it covers |
-| --- | --- | --- |
-| `Murmur3Test`, `Fnv1aTest` | 21 | The hand-written hashes against published reference values |
-| `HashStrategyTest` | 17 | k positions in range, no negative index, zero-step guard, chi-square spread, UTF-8 |
-| `BloomFilterTest` | 24 | The required cases, sizing, bad arguments |
-| `BloomFilterMathTest` | 4 | 9,585,059 bits, k = 7, 1,198,133 bytes, and the 1% and 15.7% predictions |
-| `BloomFilterAccuracyTest` (tagged `slow`) | 2 | Measured false-positive rate at 1× and 2× capacity |
-| `BloomFilterConcurrencyTest` | 2 | No lost bits with 16 threads |
-| `PaymentServiceTest` | 10 | Every path of the payment flow, including "the filter skipped the DB lookup" (`verify(repo, never())`) |
-| `PaymentConcurrencyTest` | 21 | The same-ID race and many different IDs at once, against the real database |
-| `PaymentControllerTest` | 11 | Every status code and error shape |
-| `PaymentIntegrationTest` | 1 | The whole flow over HTTP with H2 and the real filter |
-| `PaymentServiceApplicationTests` | 1 | The app starts |
+Other test classes: `Murmur3Test` and `Fnv1aTest` (reference vectors), `HashStrategyTest` (ranges, negative values, zero step, spread), `BloomFilterMathTest` (the sizing numbers), `BloomFilterAccuracyTest` (measured false-positive rate at 1× and 2×, tagged `slow`), `BloomFilterConcurrencyTest`, `PaymentServiceTest` (every path through the service, including a check that the DB lookup really is skipped for a new ID), `PaymentControllerTest` (status codes and error bodies) and `PaymentIntegrationTest` (the whole flow over HTTP against H2).
